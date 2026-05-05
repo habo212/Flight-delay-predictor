@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 
 from ..config import BTS_COLUMNS, RAW_DIR
+from .bts_schema import normalize_bts_columns
 from .synthetic import generate_synthetic_bts, generate_synthetic_eu_sample
 
 
@@ -27,12 +28,15 @@ def load_bts(
     fallback: str = "synthetic",
     n_synthetic: int = 250_000,
     raw_dir: Path | None = None,
+    force_synthetic: bool = False,
 ) -> pd.DataFrame:
     """Load BTS On-Time + Cause-of-Delay data.
 
-    The expected filename pattern is ``raw/bts_YYYY.csv`` (one file per year).
-    Real BTS downloads are produced by ``scripts/download_bts.py`` which
-    concatenates the monthly CSVs into one file per year.
+    Looks for files in ``raw_dir`` matching either of two filename schemes:
+
+    * ``bts_YYYY_MM.parquet`` — per-month parquet, the format produced by
+      ``scripts/download_bts.py``.  Preferred (smaller, typed, resumable).
+    * ``bts_YYYY.csv`` — legacy per-year CSV, supported for back-compat.
 
     Parameters
     ----------
@@ -40,20 +44,30 @@ def load_bts(
         Years to load.  Defaults to whatever is on disk; falls back to
         synthetic 2018-2024 if nothing is present.
     fallback : {"synthetic", "raise"}
-        Behaviour when no real CSVs are found.
+        Behaviour when no real files are found.
     n_synthetic : int
         Size of the synthetic sample if used.
     raw_dir : Path, optional
         Override default ``data/raw`` location.
+    force_synthetic : bool
+        Bypass disk lookup and always return the synthetic generator.
+        Used in unit tests for reproducibility regardless of what real
+        data happens to be cached locally.
     """
+    if force_synthetic:
+        return generate_synthetic_bts(n_flights=n_synthetic)
+
     raw_dir = Path(raw_dir) if raw_dir else RAW_DIR
-    available = sorted(raw_dir.glob("bts_*.csv"))
+    parquet_files = sorted(raw_dir.glob("bts_*.parquet"))
+    csv_files = sorted(raw_dir.glob("bts_*.csv"))
+    available: list[Path] = parquet_files + csv_files
 
     if not available:
         if fallback != "synthetic":
             raise FileNotFoundError(
-                f"No BTS CSVs found under {raw_dir}.  "
-                "Run `python scripts/download_bts.py` or pass fallback='synthetic'."
+                f"No BTS files found under {raw_dir}.  "
+                "Run `python scripts/download_bts.py --years 2024` "
+                "or pass fallback='synthetic'."
             )
         return generate_synthetic_bts(n_flights=n_synthetic)
 
@@ -67,25 +81,30 @@ def load_bts(
                 f"None of years={years} present under {raw_dir}."
             )
 
-    frames = []
+    frames: list[pd.DataFrame] = []
     for path in available:
-        df = pd.read_csv(path, parse_dates=["FL_DATE"], low_memory=False)
-        keep = [c for c in BTS_COLUMNS if c in df.columns]
-        if any(c not in df.columns for c in BTS_COLUMNS):
-            missing = set(BTS_COLUMNS) - set(df.columns)
-            raise ValueError(f"BTS file {path} is missing columns: {missing}")
-        frames.append(df[keep])
+        if path.suffix == ".parquet":
+            df = pd.read_parquet(path)
+        else:
+            df = pd.read_csv(path, low_memory=False)
+        df = normalize_bts_columns(df)
+        frames.append(df)
 
     out = pd.concat(frames, ignore_index=True)
     return out.sort_values("FL_DATE").reset_index(drop=True)
 
 
 def _year_from_filename(path: Path) -> int:
-    stem = path.stem  # bts_2023
-    try:
-        return int(stem.split("_")[-1])
-    except ValueError:
-        return -1
+    """Extract the year from filenames like bts_2024.csv or bts_2024_03.parquet."""
+    parts = path.stem.split("_")
+    for tok in parts[1:]:
+        try:
+            n = int(tok)
+        except ValueError:
+            continue
+        if 1900 <= n <= 2100:
+            return n
+    return -1
 
 
 def load_eu_sample(

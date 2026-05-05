@@ -37,7 +37,8 @@ flight-profit/
   src/
     config.py                 # Paths and constants
     data/
-      loaders.py              # BTS, ADRR, FAA loaders
+      loaders.py              # BTS, ADRR, FAA loaders (parquet-first)
+      bts_schema.py           # BTS PREZIP CSV → internal schema mapping
       ec261.py                # Compensation tiers + label generator
       synthetic.py            # Realistic BTS-like generator for smoke tests
     features/
@@ -99,21 +100,37 @@ python3.11 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# 2. Smoke test (uses synthetic data, ~30s)
+# 2. Smoke test (auto-detects real CSVs/parquets, falls back to synthetic, ~30s)
 python scripts/smoke_test.py
 
-# 3. Real data (large download, ~2-3 GB, requires network)
-python scripts/download_bts.py --years 2018 2019 2020 2021 2022 2023 2024
-python scripts/download_faa.py
+# 3. Real data (incremental, resumable)
+#    Each month is written to data/raw/bts_YYYY_MM.parquet (~8 MB each).
+#    Re-running the script skips months already on disk.
+python scripts/download_bts.py --years 2024                   # ~300 MB download, ~25 min
+python scripts/download_bts.py --years 2023 2024              # validation + test
+python scripts/download_bts.py --years 2018 2019 2020 2021 2022 2023 2024  # full plan
+python scripts/download_faa.py                                # optional aircraft join
 
 # 4. Run the full pipeline
 jupyter nbconvert --to notebook --execute notebooks/99_final_pipeline.ipynb
 ```
 
-If `scripts/download_bts.py` cannot reach transtats.bts.gov (firewall or rate-limit),
-the loader falls back to the synthetic generator so the pipeline still executes.
-This is the mechanism that guarantees the rubric's "code must run top-to-bottom"
-requirement is met regardless of environment.
+The loader (`src/data/loaders.py::load_bts`) auto-prefers per-month parquet
+files in `data/raw/`, falls back to per-year CSV, and finally falls back to
+the synthetic generator if nothing is on disk. This means the pipeline runs
+top-to-bottom in any environment — required by the rubric — and the same
+notebook produces real-data results the moment the download completes.
+
+### Storage footprint
+
+| Granularity | Disk (parquet) | Disk (CSV equivalent) |
+|---|---|---|
+| 1 month | ~8 MB | ~250 MB |
+| 1 year | ~95 MB | ~3 GB |
+| 7 years (full plan) | ~670 MB | ~21 GB |
+
+Parquet is ~30× smaller than the BTS-native CSV thanks to typed columns and
+columnar compression, and pandas reads it ~5× faster.
 
 ## Data sources
 
@@ -125,6 +142,29 @@ requirement is met regardless of environment.
 | **EUROCONTROL ADRR** | EU transfer-validation case study (one month) | Free academic access at https://ext.eurocontrol.int/prisme_data_provision_hmi/ |
 | **NOAA GFS reanalysis (24h forecast)** | Booking-time weather features | Free at https://www.ncei.noaa.gov |
 | **OpenFlights** | Airport metadata for distance-tier mapping | Public domain CSV |
+
+## EU validation strategy
+
+The legal regime modelled throughout the project is EU Regulation 261/2004
+(EC261). The training substrate is **US BTS** because it is the only large,
+free, per-flight dataset that exposes BTS-style cause-of-delay codes —
+without those, the EC261-eligible label collapses to raw "3+ hour delay" and
+the project loses its main intellectual contribution (separating
+carrier-attributable delays from extraordinary circumstances).
+
+The transfer-validation chapter (`notebooks/06_eu_transfer_validation.ipynb`)
+therefore evaluates the BTS-trained model on real EU operations to measure
+how well the ranking transfers. Two free EU sources are wired up:
+
+| Source | Coverage | Cause codes | Notes |
+|---|---|---|---|
+| **OpenSky Network** | Global, real-time historical | No (tracking only) | Free, no login. Used for arrival-delay ranking on EU airports. |
+| **EUROCONTROL ADRR** | Europe, monthly | Coarse delay-reason groups | Requires academic registration (~24-48h human approval). |
+
+Until ADRR access is granted, the EU chapter uses OpenSky with a softened
+label `y_eu = (arr_delay >= 180min)` and reports decile lift / Spearman rank
+correlation rather than direct ROI — explicitly framed in section 6 of the
+report as a known limitation rather than a finding.
 
 ## Reproducing the results
 

@@ -31,32 +31,56 @@ def temporal_split(
     train_years: tuple[int, ...] = TRAIN_YEARS,
     val_years: tuple[int, ...] = VAL_YEARS,
     test_years: tuple[int, ...] = TEST_YEARS,
+    train_frac: float = 0.65,
+    val_frac: float = 0.15,
 ) -> TemporalSplit:
-    """Split rows by FL_DATE year.
+    """Split rows temporally on ``FL_DATE``.
 
-    If the dataset doesn't contain all the configured years (typical for the
-    synthetic generator with a shorter range), we degrade gracefully: the
-    last 20% of unique years go to test, the previous 15% to validation.
+    Uses the configured year-based split when ALL three sets are populated.
+    Otherwise degrades to:
+
+    1. **Multi-year fallback** (≥3 unique years) — last 20% of years to test,
+       previous 15% to validation.
+    2. **Sub-year fallback** (≤2 unique years, e.g. when only one year or one
+       month of data is on disk) — quantile split on the raw date so we still
+       respect time order. ``train_frac`` and ``val_frac`` control the cuts;
+       defaults give 65% / 15% / 20% by date.
     """
-    years = pd.to_datetime(df["FL_DATE"]).dt.year.to_numpy()
+    dates = pd.to_datetime(df["FL_DATE"])
+    years = dates.dt.year.to_numpy()
     available = sorted(np.unique(years).tolist())
 
     train_set = set(train_years) & set(available)
     val_set = set(val_years) & set(available)
     test_set = set(test_years) & set(available)
 
-    if not (train_set and val_set and test_set):
+    if train_set and val_set and test_set:
+        return TemporalSplit(
+            train_idx=np.flatnonzero(np.isin(years, list(train_set))),
+            val_idx=np.flatnonzero(np.isin(years, list(val_set))),
+            test_idx=np.flatnonzero(np.isin(years, list(test_set))),
+        )
+
+    if len(available) >= 3:
         n = len(available)
         n_test = max(1, int(round(n * 0.20)))
         n_val = max(1, int(round(n * 0.15)))
         test_set = set(available[-n_test:])
-        val_set = set(available[-(n_test + n_val):-n_test]) or {available[-(n_test + 1)]}
+        val_set = set(available[-(n_test + n_val):-n_test])
         train_set = set(available) - val_set - test_set
+        return TemporalSplit(
+            train_idx=np.flatnonzero(np.isin(years, list(train_set))),
+            val_idx=np.flatnonzero(np.isin(years, list(val_set))),
+            test_idx=np.flatnonzero(np.isin(years, list(test_set))),
+        )
 
+    timestamps = dates.astype("int64").to_numpy()
+    train_cut = np.quantile(timestamps, train_frac)
+    val_cut = np.quantile(timestamps, train_frac + val_frac)
     return TemporalSplit(
-        train_idx=np.flatnonzero(np.isin(years, list(train_set))),
-        val_idx=np.flatnonzero(np.isin(years, list(val_set))),
-        test_idx=np.flatnonzero(np.isin(years, list(test_set))),
+        train_idx=np.flatnonzero(timestamps <= train_cut),
+        val_idx=np.flatnonzero((timestamps > train_cut) & (timestamps <= val_cut)),
+        test_idx=np.flatnonzero(timestamps > val_cut),
     )
 
 

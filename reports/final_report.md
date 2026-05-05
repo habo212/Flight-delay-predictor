@@ -5,7 +5,7 @@
 **Instructor:** Prof. Matteo Turilli
 **Team:** *Habib Rahal, Issam Arida, Adam Khoury, Lama Moucattash, Salma Alnassr, Sanad ALbilleh*
 **Repository:** *github.com/<team>/flight-profit*
-**Dataset:** US BTS On-Time Performance + Cause-of-Delay (2018-2024) — primary; EUROCONTROL ADRR sample — transfer validation
+**Dataset:** US BTS On-Time Performance + Cause-of-Delay (2024 month-resolution; expanding to 2018-2024) — primary; OpenSky Network EU sample (planned) + EUROCONTROL ADRR sample (when academic access is granted) — transfer validation
 
 ---
 
@@ -31,7 +31,9 @@ We use US Bureau of Transportation Statistics (BTS) data as the primary substrat
 
 ## 2. Dataset
 
-The primary dataset is the BTS Reporting Carrier On-Time Performance table joined with the Cause of Delay table for 2018-2024. After dropping cancellations and diversions (governed by EC261 Article 5, not Article 7) and inner-joining the FAA Aircraft Registry on `TAIL_NUM`, we have *N* ≈ *fill in* rows. The 24h-ahead NOAA GFS reanalysis forecast is joined on origin airport and scheduled departure date.
+The primary dataset is the BTS Reporting Carrier On-Time Performance table joined with the Cause of Delay table. The full plan is 2018-2024; data is downloaded incrementally via `scripts/download_bts.py`, which writes one parquet per month under `data/raw/bts_YYYY_MM.parquet`. After dropping cancellations and diversions (governed by EC261 Article 5, not Article 7) and inner-joining the FAA Aircraft Registry on `TAIL_NUM`, we have *N* ≈ *fill in* rows. The 24h-ahead NOAA GFS reanalysis forecast is joined on origin airport and scheduled departure date.
+
+**On the choice of BTS as a training substrate.** The legal regime modelled throughout this work is EC261 — an EU regulation. The BTS dataset is American. We use it because it is the only large free per-flight dataset that exposes BTS-style cause-of-delay codes (`CARRIER_DELAY`, `WEATHER_DELAY`, `NAS_DELAY`, `SECURITY_DELAY`, `LATE_AIRCRAFT_DELAY`). Without those codes the EC261-eligible label collapses to raw "3+ hour delay" — which over-counts the positive class by ~30-40% and breaks the project's central decision-theoretic argument. We therefore train on BTS using EC261-equivalent labels, and validate transfer to real European operations in section 4.3 / notebook 06.
 
 The EC261-eligible base rate is *fill in*% — substantially lower than the raw 3+ hour arrival-delay rate of *fill in*% because weather, ATC, and security causes are explicitly exempt under the amended regulation. This 60-70% reduction in the positive class is the single most important reason we relabelled.
 

@@ -14,7 +14,7 @@ from src.pipeline.splits import temporal_split
 
 def test_pipeline_end_to_end_runs_and_predicts():
     warnings.filterwarnings("ignore", category=RuntimeWarning)
-    df = load_bts(fallback="synthetic", n_synthetic=10_000)
+    df = load_bts(force_synthetic=True, n_synthetic=10_000)
     df = prepare_modelling_frame(df)
     df = add_ticket_price(df)
     y = label_eligible_delay(df).to_numpy()

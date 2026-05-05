@@ -31,13 +31,17 @@ from src.pipeline.splits import temporal_split
 
 
 def main() -> int:
+    from src.config import RAW_DIR
+
     t0 = time.time()
-    print("Loading synthetic BTS data ...")
+    has_real = any(RAW_DIR.glob("bts_*.parquet")) or any(RAW_DIR.glob("bts_*.csv"))
+    print(f"Loading BTS data ({'real CSV/parquet on disk' if has_real else 'synthetic fallback'}) ...")
     df = load_bts(fallback="synthetic", n_synthetic=60_000)
     df = prepare_modelling_frame(df)
     df = add_ticket_price(df, seed=1)
     y = label_eligible_delay(df).to_numpy()
-    print(f"  shape={df.shape}, base rate={y.mean():.3%}")
+    print(f"  shape={df.shape}, base rate={y.mean():.3%}, "
+          f"date range={df['FL_DATE'].min().date()} → {df['FL_DATE'].max().date()}")
 
     split = temporal_split(df)
     print(f"  train={len(split.train_idx):,}  val={len(split.val_idx):,}  test={len(split.test_idx):,}")
