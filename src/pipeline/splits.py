@@ -100,7 +100,9 @@ class ExpandingTimeSeriesSplit:
             raise ValueError(
                 "ExpandingTimeSeriesSplit requires a DataFrame with FL_DATE column"
             )
-        days = pd.to_datetime(X["FL_DATE"]).astype("int64").to_numpy() // 86_400_000_000_000
+        days = (
+            pd.to_datetime(X["FL_DATE"]).values.astype("datetime64[D]").astype("int64")
+        )
         order = np.argsort(days, kind="mergesort")
         days_sorted = days[order]
         unique_days = np.unique(days_sorted)

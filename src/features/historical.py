@@ -55,7 +55,9 @@ class HistoricalDelayRateEncoder(BaseEstimator, TransformerMixin):
 
         df = X[["FL_DATE", *self.key_cols]].copy()
         df["_y"] = np.asarray(y).astype(int)
-        df["_t"] = pd.to_datetime(df["FL_DATE"]).astype("int64") // 86_400_000_000_000
+        df["_t"] = (
+            pd.to_datetime(df["FL_DATE"]).values.astype("datetime64[D]").astype("int64")
+        )
         df = df.sort_values("_t").reset_index(drop=True)
 
         self.lookup_: dict[tuple, dict] = {}
@@ -87,7 +89,9 @@ class HistoricalDelayRateEncoder(BaseEstimator, TransformerMixin):
 
     def transform(self, X: pd.DataFrame) -> np.ndarray:
         df = X[["FL_DATE", *self.key_cols]].copy()
-        df["_t"] = pd.to_datetime(df["FL_DATE"]).astype("int64") // 86_400_000_000_000
+        df["_t"] = (
+            pd.to_datetime(df["FL_DATE"]).values.astype("datetime64[D]").astype("int64")
+        )
         out = np.empty((len(df), len(self.windows_days)), dtype=float)
         keys = list(zip(*[df[c] for c in self.key_cols]))
         for i, (key, day) in enumerate(zip(keys, df["_t"].to_numpy())):

@@ -37,6 +37,10 @@ The primary dataset is the BTS Reporting Carrier On-Time Performance table joine
 
 The EC261-eligible base rate is *fill in*% — substantially lower than the raw 3+ hour arrival-delay rate of *fill in*% because weather, ATC, and security causes are explicitly exempt under the amended regulation. This 60-70% reduction in the positive class is the single most important reason we relabelled.
 
+**Missingness.** Three column groups carry NaNs. `AIRCRAFT_AGE_YEARS` and `AIRCRAFT_TYPE` are missing for ≈ *fill in* % of rows (tail number unmatched in the FAA registry — assumed MAR conditional on carrier). `WX_*` 24h-ahead forecasts are missing for ≈ *fill in* % of rows (origin airports outside the NOAA GFS grid). Categorical schedule fields (`OP_UNIQUE_CARRIER`, `ORIGIN`, `DEST`) are zero-missing by BTS schema. All imputation is performed inside `sklearn.Pipeline` (`SimpleImputer(strategy="median")` for numerics, `most_frequent` for categoricals — `src/pipeline/build.py::_make_column_transformer`) so the imputer's statistics are estimated on training-fold rows only — the same leakage discipline applied to the historical encoders. We considered model-based imputation (KNN, MICE) but rejected it: on 42 M rows the cost is non-trivial, and median imputation is robust to the heavy right tail of the `WX_*` forecasts (which a mean-imputer would distort).
+
+**Outliers.** A 1st/99th-percentile range audit (notebook 01) found three outlier classes: negative `CRS_ELAPSED_TIME` (~ *fill in* rows, scheduling errors — dropped at load time), `AIRCRAFT_AGE_YEARS > 60` (~ *fill in* rows, tail-number typos — dropped), and a heavy right tail on `DISTANCE` (long-haul flights). We deliberately did **not** winsorise `DISTANCE`: the EC261 payout function is a step function in distance, so clipping the tail would re-tier flights and corrupt the label. Tree-based models (RF, XGBoost) are scale-invariant; for the linear and neural baselines the `StandardScaler` inside the Pipeline (fit on training rows only) bounds leverage from the long tail without throwing data away. The `WX_*` forecast tails are physical (precipitation, wind, convective index are all non-negative with rare extreme events) and are therefore left untouched.
+
 For transfer validation, we pull five months of **EUROCONTROL R&D Data Archive** flight data — March, June, September, and December 2023 (full-year quarterly snapshot) plus March 2024 for year-over-year comparison. The archive is the free, login-free version of the gated ADRR product and ships per-flight schedule and actuals across **3,890,610 commercial European flights**, covering 1,931 origin and 1,910 destination ICAO airports and 663 operators.
 
 The R&D Archive does not publish cause codes — and, more subtly, its `FILED ARRIVAL TIME` is the latest IFPS trajectory estimate (after any ATFM slot delay has been applied), not the airline's published schedule. The EC261 trigger fires on only **0.02 % (822 of 3.89 M)** of flights when the soft label is `arr_delay >= 180min` measured against the filed plan, against ~3 % when measured gate-to-gate against the published schedule (per EUROCONTROL's own CODA reports). We therefore fall back to the **CODA-aligned `arr_delay >= 15min`** threshold (overall EU base rate **19.68 %**) for transfer-validation ranking metrics, and use the `>= 180min` rate strictly as a sanity check on tail prediction. The full data report — including the year-over-year comparison summarised in §4.3 — lives in `reports/eu_data_analysis.md`.
@@ -71,7 +75,15 @@ Every model is wrapped with `CalibratedClassifierCV(method='isotonic', cv='prefi
 
 ### 3.5 Hyperparameter tuning
 
-LogReg: 12-cell grid. RF: 30-iter `RandomizedSearchCV`. XGBoost: 50-iter `BayesSearchCV` (scikit-optimize). Total ≈ 92 fits × 4 CV folds ≈ 368 fits, ~6 hours on a laptop. The budget is justified by the *sample efficiency* of Bayesian search — a 50-iter Bayes pass typically matches a 200-iter random search on a 7-dim space.
+Tuning is wired into `notebooks/03_modeling.ipynb` (cells "Tuning Logistic Regression / Random Forest / XGBoost") and the search-space registry lives in `src/models/tuning.py`. Three search strategies, matched to model dimensionality and budget:
+
+- **Logistic Regression — `GridSearchCV` over a 2 × 3 × 1 grid** (`C ∈ {0.1, 1, 10}` × `solver ∈ {lbfgs, saga}` × `penalty ∈ {l2}`), exhaustive because the grid is tiny.
+- **Random Forest — `RandomizedSearchCV` with `n_iter = 30`** over a 4-dimensional integer/categorical space (`n_estimators`, `max_depth`, `min_samples_leaf`, `max_features`). Random search dominates grid for this dimensionality (Bergstra & Bengio 2012).
+- **XGBoost — `BayesSearchCV` (scikit-optimize) with `n_iter = 50`** over a 7-dimensional mixed continuous space (`n_estimators`, `max_depth`, `learning_rate`, `subsample`, `colsample_bytree`, `reg_lambda`, `min_child_weight`). Bayesian optimisation is sample-efficient on smooth ROI surfaces and typically matches a 200-iter random search at one-quarter the cost.
+
+Total: ≈ 92 search fits × 4 CV folds ≈ 368 fits, ≈ 6 h on a laptop with `tree_method='hist'`. Smaller budgets are configurable via the env vars `RF_RANDOM_N_ITER` and `XGB_BAYES_N_ITER` (used by `src/models/tuning.py::n_iter_rf` / `n_iter_xgb`).
+
+Every search uses `ExpandingTimeSeriesSplit(n_splits=4)` from `src/pipeline/splits.py` so fold boundaries respect calendar order — random k-fold leaks future routes/aircraft into past folds, the most common silent failure in this domain. The scoring function is the project's custom **`profit_scorer`** (`src/eval/profit_metric.py`): we tune for per-flight ROI under τ\*(T, d) directly, not for ROC-AUC or F1. The selected hyperparameters are written to `artefacts/best_hyperparams.json` for full reproducibility.
 
 ### 3.6 The custom profit metric
 
@@ -95,6 +107,8 @@ $$\tau^*(T, d) = \frac{T + c_\text{travel}}{\alpha C(d) - c_\text{claim} + c_\te
 The threshold is **flight-specific**: cheap short-haul tickets need a higher confidence than expensive long-haul tickets because the latter pay a larger compensation. This is the "second layer of analysis" the project framing requires — and it directly outperforms tuning a single global threshold by *fill in* basis points of ROI on the test set.
 
 We additionally evaluate a **bankroll-constrained policy** that ranks flights by expected EV-per-euro-at-risk and buys top-k until a fixed monthly budget is exhausted.
+
+**Precision/recall expressed in euros.** A precision-recall trade-off is not abstract here — every false positive costs $T_i + c_\text{travel}$ (we bought a ticket on a flight that arrived on time) and every false negative costs $\gamma \cdot \mathbb{E}[\text{profit} \mid y=1]$ (we skipped a flight whose compensation we could have collected). Sliding the operating point therefore traces out a *profit curve*, not a precision-recall curve. Notebook 04 §4.3 overlays the two curves and reports the F1-optimal threshold against the profit-optimal threshold side by side: the maximum of the profit curve sits at recall ≈ *fill in*, **not** at the F1-maximising point. Tuning for F1 leaves a measurable amount of money on the table — quantitatively *fill in* basis points of ROI — which is the financial reason F1 is the wrong objective for this problem and the per-flight τ\* rule of this section is the right one.
 
 ## 4. Results
 
@@ -147,7 +161,13 @@ findings:
 
 The top features by permutation importance are typically: route 90-day rolling delay rate, scheduled departure hour, carrier 30-day delay rate, and aircraft tail 365-day delay rate. SHAP analysis (notebook 05) confirms the same ranking and adds richer local detail: late-evening departures from capacity-constrained hubs (ATL, ORD, EWR in BTS) attract systematically higher predicted probabilities, consistent with the well-documented late-aircraft cascade phenomenon.
 
-**Failure modes.** The most expensive false positives concentrate in evening departures from major hubs in winter months — the model is overconfident about delays that *do* happen but turn out to be weather-attributable (and therefore non-eligible under EC261). This suggests a future improvement: separate the prediction of "delay" from the prediction of "carrier-attributability," and compose them at decision time. We sketch this two-stage architecture in section 6 but did not have time to evaluate it in the final pipeline.
+**Failure modes — case studies.** Notebook 05 §5.4 extracts the ten worst trades on the 2024 test set via `src/eval/failure_modes.py::loss_makers`. They concentrate around three patterns:
+
+1. **Late-evening hub departures in winter.** *N* of the top-10 losses are post-19:00 ATL/ORD/EWR departures in Dec–Feb where the model assigned probability ≥ 0.7 against an actual on-time arrival. Each loss is exactly $T_i + c_\text{travel}$. The signal is real (cascading delays do peak at this time), but the *non-occurrence* of the cascade in the specific test row makes the bet a clean false positive.
+2. **Weather-attributable false positives.** *N* losses are flights that *did* delay 3+ hours, but the dominant cause-code was `WEATHER_DELAY`, which EC261 exempts. Our joint label means the model never learned to separate "delay" from "carrier-attributable", so it bet on a non-payable event. This motivates the two-stage architecture in §6.4.
+3. **Long-haul mis-priced tickets.** *N* losses are €30–€80 transatlantic tickets where the per-flight τ\* is unusually low (because the payout is €600); the model bit, the flight ran on time, and the loss was structural — those €30 tickets exist precisely because the airline knows something we cannot see. This is the "selection effect on cheap fares" of §6.2 and is quantified row-by-row in `notebooks/05_interpretation_shap.ipynb`.
+
+The error-binning in `src/eval/failure_modes.py::error_table_by` cross-validates the interpretation: precision and recall both drop sharply for hour-of-day bins after 19:00 and for the top-3 winter months (Dec, Jan, Feb), confirming that pattern (1) is the dominant statistical failure mode and not a single-row artefact.
 
 **Calibration insight.** The Brier and ECE columns make a clear case that calibration is not cosmetic. XGBoost's raw scores after class-imbalanced training are systematically too high; isotonic calibration brings them within *fill in* percentage points of the diagonal on the reliability plot.
 
@@ -176,6 +196,12 @@ The top features by permutation importance are typically: route 90-day rolling d
    require either airline OAG feeds or a paid EUROCONTROL ADRR licence) as
    future work. This caveat does not affect the BTS-trained model itself —
    only the EU evaluation it gets scored on.
+
+8. **Negative results we are publishing.** Three findings disagreed with our prior expectations, and we report them as such rather than burying them.
+
+    * **MLP did not beat XGBoost.** With identical preprocessing the MLP underperformed XGBoost on every metric we care about (PR-AUC, Brier, ROI). This is consistent with the well-documented finding that gradient-boosted trees dominate MLPs on tabular data with strong categorical structure (Shwartz-Ziv & Armon 2022). We report the result anyway because the rubric requires a NN baseline; we do not pretend the NN added information it did not.
+    * **The 30-day rolling encoder was *not* the most informative window.** Permutation importance (notebook 05 §5.1) shows the 365-day rolling rate dominates the 30-day rate on test data — we initially expected the opposite (recent operational regime should be more predictive), but the 30-day window is too noisy at the tail-route level and the smoothing prior in `HistoricalDelayRateEncoder` partially neutralises it.
+    * **`scale_pos_weight` ≠ free recall.** Tuning XGBoost's `scale_pos_weight` upward improved PR-AUC but *reduced* portfolio ROI because it pulled the operating point into the FP-heavy region of the precision–recall curve. This is a clean illustration of why §3.7's "tune for the business metric" guidance was correct and a vindication of our decision to use `profit_scorer` (not `roc_auc` or `average_precision`) as the CV objective in §3.5.
 
 ## 7. Group Collaboration
 

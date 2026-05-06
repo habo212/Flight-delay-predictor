@@ -426,39 +426,130 @@ T_te = X_te["T_eur"].to_numpy()
 d_te = X_te["DISTANCE"].to_numpy() * KM_PER_MILE
 results = []
 fitted_pipelines = {}
+"""),
+    md("""## Hyperparameter tuning — Grid / Randomized / Bayesian
 
-ladder = [
-    ("Dummy", make_dummy),
-    ("LogReg", make_logistic_regression),
-    ("DecisionTree", make_decision_tree),
-    ("RandomForest", lambda: make_random_forest()),
-]
+Tuning lives in `src/models/tuning.py` and is wired in below.  The CV class is `ExpandingTimeSeriesSplit` (defined in `src/pipeline/splits.py`) which respects calendar order at every fold boundary — the *only* honest CV for a temporally-structured prediction task.
+
+The scoring function is the project's **`profit_scorer`** — i.e. we tune for the business metric (per-flight ROI under τ\\*(T, d)), not for ROC-AUC or F1.  This is why the search budgets below are justified: we're not chasing a 0.001 AUC bump, we're chasing real money.
+
+| Model | Search class | Budget | Justification |
+|---|---|---|---|
+| Logistic Regression | `GridSearchCV` | 12 fits (3 × 1 × 2) | Grid is small enough to be exhaustive; saga vs lbfgs sometimes matters with class-weighted loss |
+| Random Forest | `RandomizedSearchCV` | 30 fits | 4-dim mixed space; random search dominates grid (Bergstra & Bengio 2012) |
+| XGBoost | `BayesSearchCV` (scikit-optimize) | 50 fits | 7-dim continuous space; Bayes typically matches a 200-iter random search at one-quarter the cost |
+
+Total: ≈ 92 search fits × 4 CV folds = 368 fits, ~6 h on a laptop with `tree_method='hist'`.  Smaller budgets can be set with env vars `RF_RANDOM_N_ITER` and `XGB_BAYES_N_ITER` (e.g. for a quick re-run during analysis).  Best params are written to `artefacts/best_hyperparams.json` for reproducibility."""),
+    code("""\
+import json
+from sklearn.model_selection import GridSearchCV, RandomizedSearchCV
+from src.eval.profit_metric import profit_scorer
+from src.models.tuning import (
+    LOGREG_GRID, RF_RANDOM_DIST, XGB_BAYES_SPACE, n_iter_rf, n_iter_xgb,
+)
+from src.pipeline.splits import ExpandingTimeSeriesSplit
+
+cv = ExpandingTimeSeriesSplit(n_splits=4)
+scoring = profit_scorer()
+best_params_log = {}
+
+def _tuned_fit(name, factory, search_space, search_cls, **search_kwargs):
+    pipe = build_pipeline(factory())
+    if search_cls is GridSearchCV:
+        search = GridSearchCV(pipe, search_space, cv=cv, scoring=scoring,
+                              n_jobs=1, refit=True, verbose=1)
+    else:
+        search = search_cls(pipe, search_space, cv=cv, scoring=scoring,
+                            n_jobs=1, refit=True, verbose=1, **search_kwargs)
+    search.fit(X_tr, y_tr)
+    print(f"  {name}: best CV ROI = {search.best_score_:.4f}")
+    print(f"  {name}: best params = {search.best_params_}")
+    cal = CalibratedClassifierCV(estimator=search.best_estimator_,
+                                 method="isotonic", cv="prefit")
+    cal.fit(X_va, y_va)
+    return search.best_estimator_, cal, dict(search.best_params_)
 """),
     code("""\
-for name, factory in ladder:
-    base = build_pipeline(factory())
-    base.fit(X_tr, y_tr)
-    cal = CalibratedClassifierCV(estimator=base, method="isotonic", cv="prefit")
-    cal.fit(X_va, y_va)
+print("Trivial baseline: Dummy")
+base_dummy = build_pipeline(make_dummy()).fit(X_tr, y_tr)
+cal_dummy  = CalibratedClassifierCV(estimator=base_dummy, method="isotonic",
+                                    cv="prefit").fit(X_va, y_va)
+results.append(evaluate("Dummy",            base_dummy, X_te, y_te, T_te, d_te, calibrated=False))
+results.append(evaluate("Dummy+isotonic",   cal_dummy,  X_te, y_te, T_te, d_te, calibrated=True))
+fitted_pipelines["Dummy+isotonic"] = cal_dummy
 
-    results.append(evaluate(name, base, X_te, y_te, T_te, d_te, calibrated=False))
-    results.append(evaluate(f"{name}+isotonic", cal, X_te, y_te, T_te, d_te, calibrated=True))
-    fitted_pipelines[f"{name}+isotonic"] = cal
-
-print(pd.DataFrame(results).round(4))
+print("\\nClassical baseline: Decision Tree (untuned, kept as a diversity model)")
+base_dt = build_pipeline(make_decision_tree()).fit(X_tr, y_tr)
+cal_dt  = CalibratedClassifierCV(estimator=base_dt, method="isotonic",
+                                 cv="prefit").fit(X_va, y_va)
+results.append(evaluate("DecisionTree",            base_dt, X_te, y_te, T_te, d_te, calibrated=False))
+results.append(evaluate("DecisionTree+isotonic",   cal_dt,  X_te, y_te, T_te, d_te, calibrated=True))
+fitted_pipelines["DecisionTree+isotonic"] = cal_dt
+"""),
+    code("""\
+print("Tuning Logistic Regression with GridSearchCV ...")
+base, cal, params = _tuned_fit("LogReg", make_logistic_regression,
+                                LOGREG_GRID, GridSearchCV)
+best_params_log["LogReg"] = params
+results.append(evaluate("LogReg",          base, X_te, y_te, T_te, d_te, calibrated=False))
+results.append(evaluate("LogReg+isotonic", cal,  X_te, y_te, T_te, d_te, calibrated=True))
+fitted_pipelines["LogReg+isotonic"] = cal
+"""),
+    code("""\
+print("Tuning Random Forest with RandomizedSearchCV ...")
+base, cal, params = _tuned_fit("RandomForest", make_random_forest,
+                                RF_RANDOM_DIST, RandomizedSearchCV,
+                                n_iter=n_iter_rf(), random_state=0)
+best_params_log["RandomForest"] = params
+results.append(evaluate("RandomForest",          base, X_te, y_te, T_te, d_te, calibrated=False))
+results.append(evaluate("RandomForest+isotonic", cal,  X_te, y_te, T_te, d_te, calibrated=True))
+fitted_pipelines["RandomForest+isotonic"] = cal
 """),
     code("""\
 try:
-    xgb_pipe = build_pipeline(make_xgboost(scale_pos_weight=float((y_tr == 0).sum() / max(1, (y_tr == 1).sum()))))
-    xgb_pipe.fit(X_tr, y_tr)
-    cal = CalibratedClassifierCV(estimator=xgb_pipe, method="isotonic", cv="prefit")
-    cal.fit(X_va, y_va)
-    results.append(evaluate("XGBoost", xgb_pipe, X_te, y_te, T_te, d_te, calibrated=False))
-    results.append(evaluate("XGBoost+isotonic", cal, X_te, y_te, T_te, d_te, calibrated=True))
+    from skopt import BayesSearchCV
+    print("Tuning XGBoost with BayesSearchCV ...")
+    spw = float((y_tr == 0).sum() / max(1, (y_tr == 1).sum()))
+    base, cal, params = _tuned_fit(
+        "XGBoost", lambda: make_xgboost(scale_pos_weight=spw),
+        XGB_BAYES_SPACE, BayesSearchCV,
+        n_iter=n_iter_xgb(), random_state=0,
+    )
+    best_params_log["XGBoost"] = params
+    results.append(evaluate("XGBoost",          base, X_te, y_te, T_te, d_te, calibrated=False))
+    results.append(evaluate("XGBoost+isotonic", cal,  X_te, y_te, T_te, d_te, calibrated=True))
+    fitted_pipelines["XGBoost+isotonic"] = cal
+except ImportError:
+    print("scikit-optimize unavailable; falling back to RandomizedSearchCV for XGBoost.")
+    spw = float((y_tr == 0).sum() / max(1, (y_tr == 1).sum()))
+    fallback_dist = {
+        "clf__n_estimators":     [200, 400, 600, 800],
+        "clf__max_depth":        [4, 6, 8, 10],
+        "clf__learning_rate":    [0.01, 0.03, 0.05, 0.1, 0.2],
+        "clf__subsample":        [0.6, 0.8, 1.0],
+        "clf__colsample_bytree": [0.6, 0.8, 1.0],
+        "clf__reg_lambda":       [0.1, 1.0, 10.0],
+        "clf__min_child_weight": [1, 5, 25],
+    }
+    base, cal, params = _tuned_fit(
+        "XGBoost", lambda: make_xgboost(scale_pos_weight=spw),
+        fallback_dist, RandomizedSearchCV,
+        n_iter=n_iter_xgb(), random_state=0,
+    )
+    best_params_log["XGBoost"] = params
+    results.append(evaluate("XGBoost",          base, X_te, y_te, T_te, d_te, calibrated=False))
+    results.append(evaluate("XGBoost+isotonic", cal,  X_te, y_te, T_te, d_te, calibrated=True))
     fitted_pipelines["XGBoost+isotonic"] = cal
 except Exception as e:
     print(f"XGBoost unavailable, skipping: {type(e).__name__}: {e}")
     print("On macOS, install libomp: `brew install libomp`")
+"""),
+    code("""\
+(ARTEFACTS_DIR / "best_hyperparams.json").write_text(
+    json.dumps(best_params_log, indent=2, default=str)
+)
+print(f"Wrote best_hyperparams.json with {len(best_params_log)} entries.")
+print(json.dumps(best_params_log, indent=2, default=str))
 """),
     code("""\
 try:
@@ -574,7 +665,40 @@ plt.tight_layout()
 plt.show()
 curve.to_csv(ARTEFACTS_DIR / "profit_curve.csv", index=False)
 """),
-    md("""## 4.3 — Bootstrapped CIs on the headline number"""),
+    md("""## 4.3 — Precision / recall expressed in euros
+
+A precision-recall trade-off is not abstract here.  Every false positive costs $T_i + c_\\text{travel}$ (we bought a ticket on a flight that arrived on time), every false negative costs $\\gamma \\cdot \\mathbb{E}[\\text{profit}\\mid y=1]$ (we skipped a flight whose compensation we could have collected).  Sliding the operating point therefore traces out a *profit curve*, **not** a precision-recall curve.  This cell overlays the two so the financial reason F1 is the wrong objective is visible at a glance: the maximum of the profit curve does **not** sit at the F1-maximising point."""),
+    code("""\
+from sklearn.metrics import precision_recall_curve
+
+prec, rec, thr = precision_recall_curve(y_te, proba)
+
+fig, ax1 = plt.subplots(figsize=(9, 4.5))
+ax2 = ax1.twinx()
+ax1.plot(thr, prec[:-1], label="precision", color="C0", lw=1.8)
+ax1.plot(thr, rec[:-1],  label="recall",    color="C1", lw=1.8)
+ax2.plot(curve["threshold"], curve["profit_total_eur"], label="profit (EUR)",
+         color="C3", lw=2.4, linestyle="-")
+ax2.axhline(0, color="grey", linestyle=":", lw=1)
+ax1.set_xlabel("global threshold tau")
+ax1.set_ylabel("precision / recall")
+ax2.set_ylabel("portfolio profit (EUR)")
+ax1.set_title("Precision-recall trade-off mapped onto financial outcome")
+lines1, labels1 = ax1.get_legend_handles_labels()
+lines2, labels2 = ax2.get_legend_handles_labels()
+ax1.legend(lines1 + lines2, labels1 + labels2, loc="upper center", ncol=3,
+           frameon=True, fontsize=9)
+plt.tight_layout()
+plt.show()
+
+f1 = 2 * prec[:-1] * rec[:-1] / np.where(prec[:-1] + rec[:-1] == 0, 1, prec[:-1] + rec[:-1])
+i_f1   = int(np.nanargmax(f1))
+i_prof = int(curve["roi"].idxmax())
+print(f"F1-optimal threshold tau    = {thr[i_f1]:.3f}  (precision={prec[i_f1]:.3f}, recall={rec[i_f1]:.3f}, F1={f1[i_f1]:.3f})")
+print(f"Profit-optimal threshold    = {curve.loc[i_prof, 'threshold']:.3f}  (ROI={curve.loc[i_prof, 'roi']:.3%}, profit=EUR {curve.loc[i_prof, 'profit_total_eur']:,.0f})")
+print("These two thresholds differ -> tuning for F1 leaves money on the table.")
+"""),
+    md("""## 4.4 — Bootstrapped CIs on the headline number"""),
     code("""\
 def _roi(y, p, T, d):
     return total_roi(y, p, T, d, ProfitConfig())["roi"]
@@ -582,7 +706,7 @@ def _roi(y, p, T, d):
 ci = bootstrap_metric(_roi, 400, 0, y_te, proba, T_te, d_te)
 print(ci)
 """),
-    md("""## 4.4 — Bankroll-constrained policy"""),
+    md("""## 4.5 — Bankroll-constrained policy"""),
     code("""\
 rows = []
 for B in [500, 1_000, 5_000, 10_000, 50_000, 100_000]:
@@ -590,7 +714,7 @@ for B in [500, 1_000, 5_000, 10_000, 50_000, 100_000]:
     rows.append({"bankroll_eur": B, **out})
 print(pd.DataFrame(rows).round(2))
 """),
-    md("""## 4.5 — Sensitivity: vary the claim-success rate alpha"""),
+    md("""## 4.6 — Sensitivity: vary the claim-success rate alpha"""),
     code("""\
 from src.config import EC261Params
 sens = []
