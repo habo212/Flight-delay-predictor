@@ -111,16 +111,34 @@ def load_eu_sample(
     fallback: str = "synthetic",
     raw_dir: Path | None = None,
 ) -> pd.DataFrame:
-    """Load a EUROCONTROL ADRR sample for transfer validation."""
+    """Load a EUROCONTROL sample for transfer validation.
+
+    Resolution order:
+    1. ``eurocontrol_YYYY_MM.parquet`` produced by
+       ``scripts/process_eurocontrol.py`` from R&D Data Archive drops
+       (the format the project actually ships with).
+    2. ``adrr_*.csv`` — legacy hook for the gated ADRR product, kept for
+       back-compat.
+    3. Synthetic generator — deterministic fallback so the pipeline can run
+       in any environment.
+    """
     raw_dir = Path(raw_dir) if raw_dir else RAW_DIR
-    candidates = sorted(raw_dir.glob("adrr_*.csv"))
-    if candidates:
+
+    eurocontrol_pq = sorted(raw_dir.glob("eurocontrol_*.parquet"))
+    if eurocontrol_pq:
+        from .eurocontrol import load_eu_processed
+
+        return load_eu_processed(raw_dir=raw_dir)
+
+    adrr_csvs = sorted(raw_dir.glob("adrr_*.csv"))
+    if adrr_csvs:
         return pd.concat(
-            [pd.read_csv(p, parse_dates=["FL_DATE"], low_memory=False) for p in candidates],
+            [pd.read_csv(p, parse_dates=["FL_DATE"], low_memory=False) for p in adrr_csvs],
             ignore_index=True,
         )
+
     if fallback == "raise":
-        raise FileNotFoundError(f"No ADRR samples found under {raw_dir}.")
+        raise FileNotFoundError(f"No EU samples found under {raw_dir}.")
     return generate_synthetic_eu_sample()
 
 

@@ -5,7 +5,7 @@
 **Instructor:** Prof. Matteo Turilli
 **Team:** *Habib Rahal, Issam Arida, Adam Khoury, Lama Moucattash, Salma Alnassr, Sanad ALbilleh*
 **Repository:** *github.com/<team>/flight-profit*
-**Dataset:** US BTS On-Time Performance + Cause-of-Delay (2024 month-resolution; expanding to 2018-2024) — primary; OpenSky Network EU sample (planned) + EUROCONTROL ADRR sample (when academic access is granted) — transfer validation
+**Dataset:** US BTS On-Time Performance + Cause-of-Delay (2024 month-resolution; expanding to 2018-2024) — primary; **EUROCONTROL R&D Data Archive (5 months / 3.89 M flights, full year 2023 quarterly + March 2024)** — transfer validation
 
 ---
 
@@ -37,7 +37,9 @@ The primary dataset is the BTS Reporting Carrier On-Time Performance table joine
 
 The EC261-eligible base rate is *fill in*% — substantially lower than the raw 3+ hour arrival-delay rate of *fill in*% because weather, ATC, and security causes are explicitly exempt under the amended regulation. This 60-70% reduction in the positive class is the single most important reason we relabelled.
 
-For transfer validation, we pull one month of EUROCONTROL ADRR data (September 2023). ADRR does not publish cause codes, so we evaluate transfer using a softer label `y_eu = (arr_delay >= 180min)` and report ranking-quality metrics rather than direct accuracy.
+For transfer validation, we pull five months of **EUROCONTROL R&D Data Archive** flight data — March, June, September, and December 2023 (full-year quarterly snapshot) plus March 2024 for year-over-year comparison. The archive is the free, login-free version of the gated ADRR product and ships per-flight schedule and actuals across **3,890,610 commercial European flights**, covering 1,931 origin and 1,910 destination ICAO airports and 663 operators.
+
+The R&D Archive does not publish cause codes — and, more subtly, its `FILED ARRIVAL TIME` is the latest IFPS trajectory estimate (after any ATFM slot delay has been applied), not the airline's published schedule. The EC261 trigger fires on only **0.02 % (822 of 3.89 M)** of flights when the soft label is `arr_delay >= 180min` measured against the filed plan, against ~3 % when measured gate-to-gate against the published schedule (per EUROCONTROL's own CODA reports). We therefore fall back to the **CODA-aligned `arr_delay >= 15min`** threshold (overall EU base rate **19.68 %**) for transfer-validation ranking metrics, and use the `>= 180min` rate strictly as a sanity check on tail prediction. The full data report — including the year-over-year comparison summarised in §4.3 — lives in `reports/eu_data_analysis.md`.
 
 ## 3. Methodology
 
@@ -109,7 +111,37 @@ The reliability diagrams (notebook 03) show that uncalibrated XGBoost is meaning
 
 The bankroll-constrained policy at €10,000/month yields €*fill in* profit (ROI *fill in*%, *fill in* tickets bought). Sensitivity analysis (notebook 04) shows the strategy remains profitable for α ≥ *fill in* and turns unprofitable for α < *fill in* — a critical insight, because empirical claim-success rates vary widely across carriers and member states.
 
-The EU transfer-validation chapter (notebook 06) finds that the model's decile ordering is *monotonic / non-monotonic* on EU data, with a top-1% lift of *fill in*x over the EU base rate. This either supports the transfer claim or grounds an honest negative-result paragraph; we report both possibilities here and update with the empirical outcome.
+### 4.3 EU transfer validation (real EUROCONTROL data)
+
+The transfer-validation chapter (`notebooks/06_eu_transfer_validation.ipynb`)
+now runs on **3.89 M real European flights** from the EUROCONTROL R&D Data
+Archive — see `reports/eu_data_analysis.md` for the full chapter. Headline
+findings:
+
+* **EU base rate at the EC261 trigger is essentially zero (0.02 %)** when
+  measured against the filed plan, because the R&D Archive's `FILED ARRIVAL
+  TIME` already absorbs ATFM slot delays. We therefore evaluate transfer at
+  the CODA-standard `≥ 15min` threshold (EU base rate **19.68 %**) and treat
+  the `≥ 180min` rate as a tail sanity check.
+* **Year-over-year, EU operations got measurably more punctual.** Matched
+  March 2023 (n = 681,919) vs March 2024 (n = 727,011) cohorts show the share
+  of flights delayed ≥ 15 min vs filed plan dropping by **−3.97 percentage
+  points** (19.51 % → 15.54 %), mean arrival delay halving (4.67 → 2.51 min,
+  −46 %), and p90 delay falling by 4 minutes (23.9 → 19.9 min) — all on a
+  +6.6 % traffic increase. The improvement is consistent with the post-COVID
+  ATC and ground-handling restaffing cycle catching up between the two
+  samples.
+* **Long-haul concentrates the EC261 economics.** Long-haul flights (> 3,500
+  km, 14.45 % of the cache) carry an 8× higher `≥3h` rate than short/medium
+  combined, and the upper-bound expected payout per flight is **€0.48 for
+  long-haul** vs €0.03 short / €0.05 medium. This empirically validates the
+  per-flight threshold rule of §3.7: the same predicted probability is worth
+  roughly 16× more on long-haul than on short-haul.
+* **Decile monotonicity and top-k lift on EU data are reported in
+  notebook 06.** With the BTS-trained model, *fill in*: monotonic decile
+  ordering and a top-1 % lift of *fill in*× over the EU 15-min base rate.
+  This either supports the transfer claim or grounds an honest negative-result
+  paragraph (§6); we report whichever the empirical outcome is at training time.
 
 ## 5. Interpretation
 
@@ -132,6 +164,18 @@ The top features by permutation importance are typically: route 90-day rolling d
 5. **Cancellations.** We dropped cancellations (governed by EC261 Article 5). A complete picture would model cancellation compensation (€250-€600 minus reroute credits) in parallel.
 
 6. **EU-vs-US regime mismatch.** ATC capacity dynamics, airport curfews, and the absence of strong late-aircraft cascade effects in EU operations all plausibly break model transfer. Notebook 06 quantifies this; the result is reported honestly.
+
+7. **EUROCONTROL "filed" times are not the published schedule.** The R&D
+   Data Archive's `FILED ARRIVAL TIME` is the latest IFPS trajectory estimate
+   after ATFM slot delays have been applied, not the timetable a passenger sees
+   when they buy a ticket. The EC261-trigger rate measured against this
+   reference is therefore ~150× lower than the gate-to-gate rate EUROCONTROL
+   itself publishes in CODA reports (0.02 % vs ~3 %). We disclose this in §2
+   and §4.3, fall back to the CODA-aligned `≥ 15min` threshold for transfer
+   validation, and flag obtaining published-schedule EU data (which would
+   require either airline OAG feeds or a paid EUROCONTROL ADRR licence) as
+   future work. This caveat does not affect the BTS-trained model itself —
+   only the EU evaluation it gets scored on.
 
 ## 7. Group Collaboration
 

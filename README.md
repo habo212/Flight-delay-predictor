@@ -123,13 +123,15 @@ notebook produces real-data results the moment the download completes.
 
 ### Storage footprint
 
-| Granularity | Disk (parquet) | Disk (CSV equivalent) |
+| Source / granularity | Disk (parquet) | Disk (CSV equivalent) |
 |---|---|---|
-| 1 month | ~8 MB | ~250 MB |
-| 1 year | ~95 MB | ~3 GB |
-| 7 years (full plan) | ~670 MB | ~21 GB |
+| BTS — 1 month | ~8 MB | ~250 MB |
+| BTS — 1 year | ~95 MB | ~3 GB |
+| BTS — 7 years (full plan) | ~670 MB | ~21 GB |
+| EUROCONTROL R&D Archive — 5 months / 3.89 M EU flights | **113 MB** | ~590 MB (gzip) |
 
-Parquet is ~30× smaller than the BTS-native CSV thanks to typed columns and
+Parquet is ~30× smaller than the BTS-native CSV (and ~5× smaller than the
+gzip-CSV the EUROCONTROL R&D Archive ships) thanks to typed columns and
 columnar compression, and pandas reads it ~5× faster.
 
 ## Data sources
@@ -139,7 +141,8 @@ columnar compression, and pandas reads it ~5× faster.
 | **BTS Reporting Carrier On-Time Performance** | Primary training data — per-flight schedule and actual times | Free CSV at https://www.transtats.bts.gov/Tables.asp?DB_ID=120 |
 | **BTS Cause of Delay** | Label generator — minutes attributed to each delay cause | Free CSV at https://www.transtats.bts.gov/ot_delay/ot_delaycause1.asp |
 | **FAA Aircraft Registry** | Aircraft age/type via tail-number join | Free CSV at https://registry.faa.gov/aircraftinquiry |
-| **EUROCONTROL ADRR** | EU transfer-validation case study (one month) | Free academic access at https://ext.eurocontrol.int/prisme_data_provision_hmi/ |
+| **EUROCONTROL R&D Data Archive** | EU transfer-validation case study (5 months, 3.89 M flights) | Free, no login required, at https://www.eurocontrol.int/dashboard/rnd-data-archive |
+| **EUROCONTROL ADRR** | EU transfer-validation case study (gated, full cause codes) | Free academic access at https://ext.eurocontrol.int/prisme_data_provision_hmi/ |
 | **NOAA GFS reanalysis (24h forecast)** | Booking-time weather features | Free at https://www.ncei.noaa.gov |
 | **OpenFlights** | Airport metadata for distance-tier mapping | Public domain CSV |
 
@@ -153,18 +156,38 @@ the project loses its main intellectual contribution (separating
 carrier-attributable delays from extraordinary circumstances).
 
 The transfer-validation chapter (`notebooks/06_eu_transfer_validation.ipynb`)
-therefore evaluates the BTS-trained model on real EU operations to measure
-how well the ranking transfers. Two free EU sources are wired up:
+evaluates the BTS-trained model on real EU operations to measure how well the
+ranking transfers. The substrate is the **EUROCONTROL R&D Data Archive** — a
+free, login-free per-flight feed:
 
-| Source | Coverage | Cause codes | Notes |
-|---|---|---|---|
-| **OpenSky Network** | Global, real-time historical | No (tracking only) | Free, no login. Used for arrival-delay ranking on EU airports. |
-| **EUROCONTROL ADRR** | Europe, monthly | Coarse delay-reason groups | Requires academic registration (~24-48h human approval). |
+| Source | Used | Coverage | Cause codes | Notes |
+|---|---|---|---|---|
+| **EUROCONTROL R&D Archive** | ✅ 5 months ingested | 2023-Mar, Jun, Sep, Dec + 2024-Mar | None (filed-vs-actual times only) | Free, no login. **3.89 M real EU flights** in cache. |
+| **EUROCONTROL ADRR** | future work | Europe, monthly | Coarse delay-reason groups | Requires academic registration (~24-48h human approval). |
+| **OpenSky Network** | not used | Global, real-time historical | None (tracking only) | Free fallback if R&D Archive is unavailable. |
 
-Until ADRR access is granted, the EU chapter uses OpenSky with a softened
-label `y_eu = (arr_delay >= 180min)` and reports decile lift / Spearman rank
-correlation rather than direct ROI — explicitly framed in section 6 of the
-report as a known limitation rather than a finding.
+Two practical caveats — quantified in `reports/eu_data_analysis.md`:
+
+1. **R&D Archive `FILED ARRIVAL TIME` is the latest IFPS trajectory estimate**,
+   not the airline's published schedule, so ATFM slot delays are absorbed
+   pre-takeoff and the `≥3h` rate sits at **0.02 %** rather than the ~3 %
+   EUROCONTROL CODA reports against the published timetable. The transfer
+   chapter therefore evaluates ranking quality at the **CODA-aligned `≥15min`
+   threshold** (EU base rate **19.68 %**) and uses the `≥3h` rate as a
+   tail-only sanity check.
+2. **No cause codes** ⇒ the label is `y_eu = (arr_delay >= threshold)`, not
+   the EC261-eligible label used at training time. The chapter reports
+   ranking-quality metrics (decile monotonicity, top-k lift, Spearman rank
+   correlation) rather than direct ROI.
+
+Reproducing the EU pipeline takes one command after dropping the zip files at
+the repo root:
+
+```bash
+unzip -q '20*.zip'                       # 5 monthly drops -> 5 directories
+python scripts/process_eurocontrol.py    # ~17 s, writes data/raw/eurocontrol_*.parquet
+python scripts/analyse_eurocontrol.py    # ~10 s, writes reports/eurocontrol_summary.{json,txt}
+```
 
 ## Reproducing the results
 
@@ -192,4 +215,5 @@ expected to commit to GitHub regularly — the syllabus penalises uneven commit 
 - AirHelp, *Annual Compensation Report* — empirical claim-success rate
 - Lundberg & Lee 2017, *A Unified Approach to Interpreting Model Predictions* (SHAP)
 - BTS Aviation Support Tables, *Reporting Carrier On-Time Performance* documentation
-- EUROCONTROL, *Aviation Data Repository for Research metadata*, April 2025
+- EUROCONTROL, *R&D Data Archive — metadata and column dictionary*, accessed via https://www.eurocontrol.int/dashboard/rnd-data-archive
+- EUROCONTROL, *CODA Punctuality and Delay Analysis*, monthly reports — used as the gate-to-gate reference for the FILED-vs-published comparison

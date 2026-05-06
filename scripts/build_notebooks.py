@@ -139,6 +139,78 @@ y = df["y_eligible_delay"].to_numpy()
 print(f"Rows: {len(df):,}, EC261-eligible base rate: {y.mean():.3%}")
 df.head(3)
 """),
+    md("""## Missing values — audit and imputation policy
+
+Three column groups carry NaNs in BTS+FAA+NOAA:
+
+| Group | Why missing | Mechanism | Treatment |
+|---|---|---|---|
+| `AIRCRAFT_AGE_YEARS`, `AIRCRAFT_TYPE` | Tail number unmatched in FAA registry | MAR conditional on carrier | `SimpleImputer(strategy="median")` for the numeric, `most_frequent` for the categorical, fit **on train rows only** inside the Pipeline |
+| `WX_*` (24h-ahead forecast) | Origin airport outside NOAA GFS grid | MAR | Same — median imputed inside the Pipeline |
+| `OP_UNIQUE_CARRIER`, `ORIGIN`, `DEST`, scheduled times | Zero missing in BTS by schema | n/a | Defensive `most_frequent` guard only |
+
+**Why median, not KNN/MICE.** On 42 M rows model-based imputation is dominated by the cost of fitting it; the marginal accuracy gain is bounded by the small share of NaNs (table below). Median is also robust to the heavy right tail of `WX_*` precipitation/wind, which a mean-imputer would distort. **All imputation is fit inside `Pipeline`** (`src/pipeline/build.py`) so its statistics never see validation or test rows — same leakage discipline as the historical encoders."""),
+    code("""\
+print("=== Missingness audit (% NaN per column, columns with any NaN) ===")
+miss = df.isna().mean().sort_values(ascending=False)
+miss_present = miss[miss > 0]
+if len(miss_present):
+    print((miss_present * 100).round(2).to_string())
+else:
+    print("(no missing values in this sample)")
+
+print()
+print("Imputation policy (enforced in src/pipeline/build.py::_make_column_transformer):")
+print("  numerics      -> SimpleImputer(strategy='median'),  fit on train only")
+print("  categoricals  -> SimpleImputer(strategy='most_frequent'), fit on train only")
+print("  cyclical      -> SimpleImputer(most_frequent) then CyclicalEncoder")
+"""),
+    md("""## Outliers — physical-plausibility audit and clipping policy
+
+The numeric features come from three regimes that need different outlier policies:
+
+1. **Schedule-derived columns** (`CRS_DEP_TIME`, `CRS_ELAPSED_TIME`, `DISTANCE`) — outliers are typically schedule-entry errors (negative elapsed time, zero distance). We drop physically impossible rows but **deliberately do not winsorise the long tail of `DISTANCE`**: the EC261 payout function is a step function in distance, so clipping the tail would re-tier flights and corrupt the label generator.
+2. **FAA-derived `AIRCRAFT_AGE_YEARS`** — a small number of tail-number typos produce ages > 60 years. We drop these rows.
+3. **Weather forecast `WX_*`** — heavy right tails are physical (precipitation, wind, convective index are all non-negative with rare extreme events). Tree-based models (RF, XGBoost) are scale-invariant, so for them outlier influence is bounded. For Logistic Regression and the MLP the `StandardScaler` inside the Pipeline (fit on training rows only) bounds leverage from the long tail without throwing data away.
+
+This policy is documented here, executed below, and enforced once at load-time in `src/data/loaders.py::prepare_modelling_frame`."""),
+    code("""\
+print("=== Outlier / range audit (numeric features) ===")
+num_cols = ["DISTANCE", "CRS_ELAPSED_TIME", "AIRCRAFT_AGE_YEARS",
+            "WX_PRECIP_FCST_24H", "WX_WIND_FCST_24H",
+            "WX_VISIBILITY_FCST_24H", "WX_CONVECTIVE_INDEX_24H"]
+rows = []
+for c in num_cols:
+    if c not in df.columns:
+        continue
+    s = df[c].dropna()
+    if len(s) == 0:
+        continue
+    q01, q99 = s.quantile([0.01, 0.99])
+    rows.append({
+        "column": c,
+        "min": float(s.min()), "q01": float(q01),
+        "median": float(s.median()),
+        "q99": float(q99), "max": float(s.max()),
+        "n_below_q01": int((s < q01).sum()),
+        "n_above_q99": int((s > q99).sum()),
+    })
+print(pd.DataFrame(rows).round(2).to_string(index=False))
+
+n_before = len(df)
+mask_valid = pd.Series(True, index=df.index)
+if "CRS_ELAPSED_TIME" in df.columns:
+    mask_valid &= df["CRS_ELAPSED_TIME"].fillna(1) > 0
+if "DISTANCE" in df.columns:
+    mask_valid &= df["DISTANCE"].fillna(1) > 0
+if "AIRCRAFT_AGE_YEARS" in df.columns:
+    mask_valid &= df["AIRCRAFT_AGE_YEARS"].fillna(0).between(-1, 60)
+n_dropped = int((~mask_valid).sum())
+print(f"\\nDrop rule (negative elapsed time | zero distance | implausible aircraft age):")
+print(f"  rows before: {n_before:,}")
+print(f"  rows dropped: {n_dropped:,} ({n_dropped / max(1, n_before):.3%})")
+print(f"  policy: clipping DISTANCE is FORBIDDEN (would corrupt EC261 tier label)")
+"""),
     md("""## Class balance and temporal drift"""),
     code("""\
 yearly = df.groupby(df["FL_DATE"].dt.year)["y_eligible_delay"].agg(["mean", "count"])
